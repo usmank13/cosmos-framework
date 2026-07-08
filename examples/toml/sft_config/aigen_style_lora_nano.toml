@@ -1,0 +1,15 @@
+# aigen_style_lora_nano — Aigen depth/seg->RGB control LoRA on Cosmos3-Nano.
+# All substantive settings live in the experiment
+# (configs/base/experiment/sft/aigen_transfer_lora.py); this TOML only names it.
+# Smoke/overfit: append trailing overrides, e.g.
+#   torchrun --nproc_per_node=1 -m cosmos_framework.scripts.train \
+#     --sft-toml=examples/toml/sft_config/aigen_style_lora_nano.toml -- \
+#     dataloader_train.dataloader.datasets.transfer.dataset.max_samples=20 trainer.max_iter=60
+
+[job]
+task       = "vfm"
+experiment = "aigen_style_lora_nano"
+project    = "cosmos3"
+group      = "aigen"
+name       = "aigen_style_lora_nano"
+wandb_mode = "disabled"

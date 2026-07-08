@@ -74,15 +74,26 @@ def _inject_lora_inplace(
 ) -> int:
     """Replace each ``<target>`` ``nn.Linear`` child in-place with ``LoraInjectedLinear``.
 
-    Match is by exact child name (e.g., ``q_proj_moe_gen``), not substring.
+    Two match forms, neither a substring match:
+      * bare name (e.g. ``q_proj_moe_gen``) — exact child-name match;
+      * dotted name (e.g. ``mlp_moe_gen.gate_proj``) — matched as a dotted
+        suffix of the module's qualified path, so shared leaf names (the text
+        and generator MLPs both have ``gate_proj`` children) can be scoped to
+        one branch.
+
     Snapshots ``named_modules()`` before mutating the tree so newly-inserted
     LoRA submodules are not re-visited.
     """
-    target_set = set(target_modules)
+    target_set = {t for t in target_modules if "." not in t}
+    dotted_targets = [t for t in target_modules if "." in t]
     replaced = 0
-    for _parent_name, parent in list(network.named_modules()):
+    for parent_name, parent in list(network.named_modules()):
         for child_name, child in list(parent.named_children()):
-            if child_name in target_set and isinstance(child, nn.Linear):
+            qualified = f"{parent_name}.{child_name}" if parent_name else child_name
+            matched = child_name in target_set or any(
+                qualified == t or qualified.endswith(f".{t}") for t in dotted_targets
+            )
+            if matched and isinstance(child, nn.Linear):
                 setattr(parent, child_name, LoraInjectedLinear(child, rank, alpha))
                 replaced += 1
     return replaced
@@ -122,7 +133,13 @@ def inject_lora_pre_fsdp(
         raise ValueError("LoRA target_modules cannot be empty")
 
     model_module_names = {name.split(".")[-1] for name, _ in network.named_modules()}
-    invalid_modules = [t for t in target_modules_list if t not in model_module_names]
+    model_qualified_names = [name for name, _ in network.named_modules()]
+    invalid_modules = [
+        t
+        for t in target_modules_list
+        if ("." not in t and t not in model_module_names)
+        or ("." in t and not any(q == t or q.endswith(f".{t}") for q in model_qualified_names))
+    ]
     if invalid_modules:
         log.warning(f"LoRA target modules not found in model: {invalid_modules}")
 

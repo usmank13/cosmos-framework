@@ -133,9 +133,16 @@ class DeviceMonitor(EveryN):
         util = torch.cuda.utilization()
         clock = torch.cuda.clock_rate()
 
-        memory_info = pynvml.nvmlDeviceGetMemoryInfo(self.handle)
-        nvml_used_gpu_mem_gb = memory_info.used / (1024**3)
-        nvml_free_gpu_mem_gb = memory_info.free / (1024**3)
+        try:
+            memory_info = pynvml.nvmlDeviceGetMemoryInfo(self.handle)
+            nvml_used_gpu_mem_gb = memory_info.used / (1024**3)
+            nvml_free_gpu_mem_gb = memory_info.free / (1024**3)
+        except pynvml.NVMLError as e:
+            # Unified-memory platforms (e.g. GB10/DGX Spark) do not expose
+            # per-device memory via NVML — report zeros instead of killing the run.
+            log.warning(f"NVML memory info unavailable ({e}); reporting 0")
+            nvml_used_gpu_mem_gb = 0.0
+            nvml_free_gpu_mem_gb = 0.0
 
         prof_data = {
             "cpu_mem_gb": cpu_mem_gb,
