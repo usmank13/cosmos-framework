@@ -96,8 +96,10 @@ def make_config() -> Config:
     register_vlm()
 
     # Register shipped experiments explicitly.
+    import cosmos_framework.configs.base.experiment.sft.aigen_depth_lora  # noqa: F401
     import cosmos_framework.configs.base.experiment.sft.aigen_transfer_lora  # noqa: F401
     import cosmos_framework.configs.base.experiment.sft.vision_sft_nano  # noqa: F401
     import cosmos_framework.configs.base.experiment.sft.vision_sft_super  # noqa: F401
     import cosmos_framework.configs.base.experiment.action.posttrain_config.action_policy_droid_nano  # noqa: F401
+    import cosmos_framework.configs.base.experiment.action.posttrain_config.aigen_action_fd  # noqa: F401
     return c

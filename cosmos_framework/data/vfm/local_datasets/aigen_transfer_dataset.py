@@ -103,6 +103,7 @@ class AigenTransferDataset(torch.utils.data.IterableDataset):
         seed: int = 0,
         tokenizer_config: Optional[Any] = None,
         max_caption_tokens: int = 2048,
+        target: str = "rgb",
     ):
         """
         Args:
@@ -119,7 +120,14 @@ class AigenTransferDataset(torch.utils.data.IterableDataset):
                 uses, e.g. ``${model.config.vlm_config.tokenizer}``); provides the
                 tokenizer for ``text_token_ids`` that PackingDataLoader budgets with.
             max_caption_tokens: Truncation cap for tokenized captions.
+            target: "rgb" (default; controls -> RGB, the pretrained transfer direction) or
+                "depth" — the depth-GENERATION experiment: ``images = [rgb, depth]``, RGB
+                clean conditioning, inverted depth as the generated last item.
+                ``control_mix`` is ignored and depth-less samples are skipped.
         """
+        if target not in ("rgb", "depth"):
+            raise ValueError(f"target must be 'rgb' or 'depth', got {target!r}")
+        self.target = target
         if len(control_mix) != 4 or any(p < 0 for p in control_mix) or sum(control_mix) <= 0:
             raise ValueError(f"control_mix must be 4 non-negative probs with positive sum, got {control_mix}")
         self.control_mix = tuple(float(p) / sum(control_mix) for p in control_mix)
@@ -146,6 +154,8 @@ class AigenTransferDataset(torch.utils.data.IterableDataset):
                 caption_path = root_path / "labels" / f"{stem}_caption_structured.json"
                 prose_path = root_path / "labels" / f"{stem}_caption_prose.txt"
                 if not depth_path.exists() and not seg_path.exists():
+                    continue
+                if target == "depth" and not depth_path.exists():
                     continue
                 if require_structured_caption and not caption_path.exists():
                     continue
@@ -189,14 +199,21 @@ class AigenTransferDataset(torch.utils.data.IterableDataset):
         return rng.choices(arms, weights=weights, k=1)[0]
 
     def _build_sample(self, meta: dict[str, str | None], rng: random.Random) -> dict | None:
-        target = _load_target_rgb(Path(meta["image"]))
-        use_depth, use_seg = self._pick_arm(rng, meta["depth"] is not None, meta["seg"] is not None)
-
-        controls: list[torch.Tensor] = []
-        if use_depth:
-            controls.append(_load_depth_control(Path(meta["depth"])))
-        if use_seg:
-            controls.append(_load_seg_control(Path(meta["seg"])))
+        rgb = _load_target_rgb(Path(meta["image"]))
+        if self.target == "depth":
+            # Depth generation: RGB is the (auto-clean) conditioning item, inverted depth
+            # is the generated last item. Same inversion as the control loader — the
+            # generated distribution must match the conditioning convention used elsewhere.
+            controls = [rgb]
+            target = _load_depth_control(Path(meta["depth"]))
+        else:
+            target = rgb
+            use_depth, use_seg = self._pick_arm(rng, meta["depth"] is not None, meta["seg"] is not None)
+            controls = []
+            if use_depth:
+                controls.append(_load_depth_control(Path(meta["depth"])))
+            if use_seg:
+                controls.append(_load_seg_control(Path(meta["seg"])))
         for control in controls:
             if control.shape != target.shape:
                 log.warning(f"AigenTransferDataset: control/target shape mismatch for {meta['image']}, skipping")

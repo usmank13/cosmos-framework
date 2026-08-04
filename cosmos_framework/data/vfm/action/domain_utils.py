@@ -18,6 +18,11 @@ EMBODIMENT_TO_DOMAIN_ID: dict[str, int] = {
     "robomind-ur": 13,
     "agibotworld": 15,
     "fractal": 20,
+    # Aigen weeding robots (high ids to dodge future upstream additions; < 32 =
+    # num_embodiment_domains). nav = 9D AV-style planar ego-pose delta; arm = nav + two
+    # 2-DoF (pitch, yaw) arm-joint slots.
+    "aigen_nav": 30,
+    "aigen_arm": 31,
 }
 
 
@@ -34,6 +39,8 @@ EMBODIMENT_TO_RAW_ACTION_DIM: dict[str, int] = {
     "robomind-ur": 10,
     "agibotworld": 29,
     "fractal": 10,
+    "aigen_nav": 9,
+    "aigen_arm": 13,
 }
 
 
