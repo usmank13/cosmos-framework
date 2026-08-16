@@ -74,7 +74,7 @@ def _make_aigen_experiment(*, name: str, lora_target_modules: str, control_mix: 
         project="cosmos3",
         group="aigen",
         name=name,
-        wandb_mode="disabled",
+        wandb_mode="online",
     )
     experiment["model"] = dict(
         config=copy.deepcopy(_LORA_MODEL_CONFIG) | dict(lora_target_modules=lora_target_modules),

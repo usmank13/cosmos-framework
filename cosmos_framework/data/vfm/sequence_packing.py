@@ -256,6 +256,10 @@ class ModalityData:
 
     # Populated during finalization (from GenerationDataClean / noise path)
     tokens: list[torch.Tensor] = field(default_factory=list)
+    # One bool per vision ITEM (parallel to token_shapes): True when the item is a depth
+    # map rather than RGB. Lets the network tag depth tokens with the depth modality
+    # embedding. Empty for non-vision modalities and for RGB-only runs.
+    item_is_depth: list[bool] = field(default_factory=list)
     condition_mask: list[torch.Tensor] = field(default_factory=list)
     noisy_frame_indexes: list[torch.Tensor] = field(default_factory=list)
     domain_id: list[torch.Tensor] = field(default_factory=list)
@@ -402,6 +406,11 @@ class PackedSequence:
                 ),  # [N_vision_noisy_tokens]
                 token_shapes=list(self.vision.token_shapes),
                 tokens=self.vision.tokens,
+                # Per-item depth flags MUST survive finalization: the network applies the
+                # depth modality embedding from this field, and finalize() rebuilding
+                # ModalityData with an explicit field list silently dropped it (embed then
+                # never fires -> zero grad -> norm pinned at exactly 0 forever).
+                item_is_depth=list(self.vision.item_is_depth),
                 condition_mask=list(self.vision.condition_mask),
                 noisy_frame_indexes=list(self.vision.noisy_frame_indexes),
             )
@@ -534,6 +543,21 @@ class SequencePlan:
     # and equal fps across items. Default False preserves single-clip and
     # image-editing semantics where items represent distinct time states.
     share_vision_temporal_positions: bool = False
+    # Per-vision-item semantic roles, in the same order as this sample's items in
+    # ``GenerationDataClean.x0_tokens_vision`` (clean conditioning items first, then noised
+    # targets). Used by the Aigen depth experiment for (a) tagging depth items with the
+    # depth modality embedding and (b) giving RGB and depth targets independent noise
+    # levels. Carried on the plan because plans pass through the dataloader untouched
+    # (``build_sequence_plans_from_data_batch`` returns ``data_batch["sequence_plan"]``
+    # verbatim), unlike ad-hoc data-batch keys which the packing collate may drop.
+    # Recognised roles: "rgb_control" | "depth_control" | "edge_control" | "rgb_target"
+    # | "depth_target". None = legacy behaviour (no roles, no per-item sigma).
+    vision_item_roles: list[str] | None = None
+    # Name of the training CONFIGURATION that produced this sample (Aigen depth
+    # experiment: "conditioned_generation" | "rgb_to_depth" | "joint_t2rgbd" | "replay").
+    # Logged-through so losses can be sliced per configuration -- plan §6 requires it
+    # because a healthy blended loss can hide a configuration that has gone dead.
+    config_name: str | None = None
 
     # -- action modality --
     has_action: bool = False
@@ -680,6 +704,7 @@ def _pack_vision_tokens(
     condition_frame_indexes_vision: list[int],
     input_timestep: float | torch.Tensor,
     curr_rope_id: int,
+    is_depth: bool = False,
     latent_patch_size: int = 1,
     vision_fps: float | None = None,
     enable_fps_modulation: bool = False,
@@ -729,6 +754,7 @@ def _pack_vision_tokens(
     patch_w = math.ceil(latent_w / latent_patch_size)
     packed_seq.vision.token_shapes.append((latent_t, patch_h, patch_w))
     packed_seq.vision.tokens.append(input_vision_tokens)
+    packed_seq.vision.item_is_depth.append(bool(is_depth))
 
     # Add image token indexes and loss information
     num_vision_tokens = latent_t * patch_h * patch_w
@@ -1136,6 +1162,8 @@ def _pack_supertokens_temporal_causal(
     # Record vision token shapes and tokens
     packed_seq.vision.token_shapes.append((latent_t, patch_h, patch_w))
     packed_seq.vision.tokens.append(input_vision_tokens)
+    # supertoken/temporal-causal path is RGB-only; no depth items here.
+    packed_seq.vision.item_is_depth.append(False)
 
     # Vision conditioning mask: (T, 1, 1)
     condition_set_vision = {idx for idx in condition_frame_indexes_vision if 0 <= idx < latent_t}
@@ -1313,6 +1341,7 @@ def pack_input_sequence(
     video_temporal_causal: bool = False,
     action_dim: int = 32,
     initial_mrope_temporal_offset: int | float = 0,
+    vision_item_is_depth: list[bool] | None = None,
 ) -> PackedSequence:
     """
     Pack a sequence of input strings and VAE latents into a packed tensor format.
@@ -1382,6 +1411,19 @@ def pack_input_sequence(
             assert plan.has_text, "All sequence plans must have has_text=True when skip_text_tokens=False"
 
     # Pack each sample based on its sequence plan
+    # When the caller supplies one timestep row per VISION ITEM (rather than per sample),
+    # each item conditions on its own noise level. Detected by length so single-item and
+    # legacy per-sample callers are unaffected.
+    _n_items = gen_data_clean.num_vision_items_per_sample
+    _total_vision_items = sum(_n_items) if _n_items is not None else len(sequence_plans)
+    per_item_timesteps = (
+        _n_items is not None
+        and input_timesteps is not None
+        and len(input_timesteps) == _total_vision_items
+        and _total_vision_items != len(sequence_plans)
+    )
+    item_is_depth_flags = vision_item_is_depth or []
+
     for sample_idx, sequence_plan in enumerate(sequence_plans):
         curr_rope_id = 0
         sample_len = 0
@@ -1390,7 +1432,7 @@ def pack_input_sequence(
         # initial_mrope_temporal_offset is non-zero only for AR inference (frame N seeds at N*tcf).
         packed_seq._mrope_temporal_offset = initial_mrope_temporal_offset
 
-        _ts = input_timesteps[sample_idx]
+        _ts = input_timesteps[min(sample_idx, len(input_timesteps) - 1)]
         input_timestep = _ts.item() if _ts.numel() == 1 else _ts  # float (TF) or Tensor(T_max,) (DF)
 
         # Pack text tokens if has_text=True and not skipped
@@ -1547,11 +1589,20 @@ def pack_input_sequence(
                         # Rewind so this item starts at the same temporal offset as item 0.
                         packed_seq._mrope_temporal_offset = items_temporal_offset_snapshot
 
+                    # Per-item timesteps: when the caller passes an array covering every
+                    # vision item (rather than one row per sample), each item conditions on
+                    # its OWN noise level -- required for independent (sigma_RGB, sigma_D).
+                    item_timestep = input_timestep
+                    if per_item_timesteps:
+                        _its = input_timesteps[idx_vision - 1]
+                        item_timestep = _its.item() if _its.numel() == 1 else _its
+
                     item_split_len = _pack_vision_tokens(
                         packed_seq=packed_seq,
                         input_vision_tokens=input_vision_tokens,
                         condition_frame_indexes_vision=item_condition_frames,
-                        input_timestep=input_timestep,
+                        input_timestep=item_timestep,
+                        is_depth=bool(item_is_depth_flags[idx_vision - 1]) if item_is_depth_flags else False,
                         curr_rope_id=curr_rope_id,
                         latent_patch_size=latent_patch_size,
                         vision_fps=vision_fps,

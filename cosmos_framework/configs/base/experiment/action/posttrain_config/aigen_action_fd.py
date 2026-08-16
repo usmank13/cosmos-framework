@@ -55,7 +55,7 @@ def _make_fd_experiment(*, name: str, embodiment: str):
         project="cosmos3",
         group="aigen_action",
         name=name,
-        wandb_mode="disabled",
+        wandb_mode="online",
     )
     # chunk_length=16 -> 17 observation frames (the internal chunk-16 setting).
     experiment["model"]["config"]["tokenizer"]["encode_exact_durations"] = [17]

@@ -1,0 +1,10 @@
+# aigen_action_fd_arm — Aigen arm actuation forward dynamics on Cosmos3-Nano.
+# All substantive settings live in the experiment config; this TOML only names it.
+
+[job]
+task       = "vfm"
+experiment = "aigen_action_fd_arm"
+project    = "cosmos3"
+group      = "aigen_action"
+name       = "aigen_action_fd_arm"
+wandb_mode = "online"

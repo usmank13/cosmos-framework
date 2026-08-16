@@ -44,7 +44,6 @@ from cosmos_framework.model.vfm.mot.parallelize_vfm_network import parallelize_v
 from cosmos_framework.model.vfm.utils.data_and_condition import (
     GenerationDataClean,
     GenerationDataNoised,
-    _expand_per_sample_to_per_vision_item,
     build_dense_sound_schedule,
     unwrap_and_densify,
 )
@@ -199,6 +198,7 @@ class OmniMoTModel(ImaginaireModel):
                 vision_gen=self.config.vision_gen,
                 action_gen=self.config.action_gen,
                 sound_gen=self.config.sound_gen,
+                depth_modality_embed=getattr(self.config, "depth_modality_embed", False),
                 position_embedding_type=self.config.diffusion_expert_config.position_embedding_type,
                 joint_attn_implementation=self.config.joint_attn_implementation,
                 timestep_scale=1.0 / float(num_train_timesteps) * self.config.diffusion_expert_config.timestep_range,
@@ -497,6 +497,7 @@ class OmniMoTModel(ImaginaireModel):
         include_end_of_generation_token: bool = False,
         skip_text_tokens: bool = False,
         initial_mrope_temporal_offset: int | float = 0,
+        vision_item_is_depth: list[bool] | None = None,
     ) -> PackedSequence:
         """Wrap ``pack_input_sequence`` with all config-derived args pre-filled.
 
@@ -510,6 +511,7 @@ class OmniMoTModel(ImaginaireModel):
             input_text_indexes=input_text_indexes,
             gen_data_clean=gen_data_clean,
             input_timesteps=input_timesteps,
+            vision_item_is_depth=vision_item_is_depth,
             special_tokens=self.llm_special_tokens,
             latent_patch_size=self.config.diffusion_expert_config.patch_spatial,
             skip_text_tokens=skip_text_tokens,
@@ -733,13 +735,29 @@ class OmniMoTModel(ImaginaireModel):
                 sigmas_vision,
             )  # [n_sound,T_vis] or None, [n_sound,T_vis] or None
 
+        # Aigen depth experiment: per-vision-item schedule (probability-gated RGB/depth
+        # coupling) + depth item flags. When no plan carries vision_item_roles this returns
+        # the duplicated-per-item schedule, i.e. exactly the legacy behaviour.
+        (
+            timesteps_vision_items,
+            sigmas_vision_items,
+            vision_item_is_depth,
+            _any_decoupled,
+        ) = self._build_per_vision_item_schedule(
+            sequence_plans,
+            timesteps_vision,
+            sigmas_vision,
+            gen_data_clean.num_vision_items_per_sample,
+        )
+
         packed_sequence = self._pack_input_sequence(
             sequence_plans,
             input_text_indexes,
             gen_data_clean,
-            timesteps_vision.cpu(),
+            timesteps_vision_items.cpu(),
             skip_text_tokens=memory_info["skip_text"],
             initial_mrope_temporal_offset=memory_info["initial_temporal_offset"],
+            vision_item_is_depth=vision_item_is_depth,
         )
 
         # Under independent_action_schedule, overwrite the vision-based action timestep the
@@ -783,12 +801,11 @@ class OmniMoTModel(ImaginaireModel):
         # list. No-op when num_vision_items_per_sample is None (standard T2I/T2V/policy cases).
         # Conditioning items get sigma=0 via their condition_mask, so the actual timestep value
         # for them does not matter.
-        timesteps_vision = _expand_per_sample_to_per_vision_item(
-            timesteps_vision, gen_data_clean.num_vision_items_per_sample
-        )  # [B_items, T_vis]
-        sigmas_vision = _expand_per_sample_to_per_vision_item(
-            sigmas_vision, gen_data_clean.num_vision_items_per_sample
-        )  # [B_items, T_vis]
+        # Already expanded per vision item above (and, for depth targets on decoupled
+        # steps, drawn independently) — reuse it so the noise actually applied matches the
+        # timestep the model was conditioned on during packing.
+        timesteps_vision = timesteps_vision_items  # [B_items, T_vis]
+        sigmas_vision = sigmas_vision_items  # [B_items, T_vis]
 
         memory_info = self.pre_noise_memory_hook(packed_sequence, gen_data_clean, memory_info)
 
@@ -816,6 +833,15 @@ class OmniMoTModel(ImaginaireModel):
             memory=memory,
         )
 
+        # Per-item configuration names, expanded from each sample's plan, for the
+        # per-configuration loss slices (plan §6).
+        vision_item_configs: list[str] = []
+        for _si, _n in enumerate(
+            gen_data_clean.num_vision_items_per_sample or [1] * len(sequence_plans)
+        ):
+            _cfg = getattr(sequence_plans[_si], "config_name", None)
+            vision_item_configs.extend([_cfg or "default"] * _n)
+
         loss, losses_dict = self._compute_losses(
             out_net=out_net,
             data_batch_packed=packed_sequence,
@@ -824,7 +850,24 @@ class OmniMoTModel(ImaginaireModel):
             is_image_batch=gen_data_clean.is_image_batch,
             timesteps_action=timesteps_action,
             timesteps_sound=timesteps_sound,
+            vision_item_configs=vision_item_configs,
         )
+
+        # Depth modality tag diagnostic (plan §2): it starts at exactly zero, so its norm
+        # lifting off zero is the signal that the model is actually using the tag. Under
+        # FSDP the parameter may be a DTensor shard -- fall back quietly if so.
+        _depth_embed = getattr(self.net, "depth_modality_embed", None)
+        if _depth_embed is None:  # FSDP/compile may nest the module
+            for _n, _p in self.net.named_parameters():
+                if _n.endswith("depth_modality_embed"):
+                    _depth_embed = _p
+                    break
+        if _depth_embed is not None:
+            try:
+                _full = _depth_embed.full_tensor() if hasattr(_depth_embed, "full_tensor") else _depth_embed
+                losses_dict["depth_modality_embed_norm"] = _full.detach().float().norm()
+            except Exception:  # diagnostics must never break a training step
+                pass
 
         # Pixel-space video shapes for VAE FLOPs estimation in callbacks (e.g. MFU).
         _vae_pixel_shapes: list[tuple[int, int, int]] = []
@@ -932,6 +975,7 @@ class OmniMoTModel(ImaginaireModel):
         is_image_batch: bool,
         timesteps_action: torch.Tensor | None = None,
         timesteps_sound: torch.Tensor | None = None,
+        vision_item_configs: list[str] | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Compute flow matching loss and auxiliary load balancing losses.
 
@@ -974,6 +1018,18 @@ class OmniMoTModel(ImaginaireModel):
             total_loss += fm_loss_vision * loss_scale
             losses_dict["flow_matching_loss_vision"] = fm_loss_vision
             losses_dict["flow_matching_loss_vision_per_instance"] = fm_loss_vision_per_instance
+
+            # Per-configuration slices (plan §6). fm_loss_vision_per_instance is [N_items];
+            # vision_item_configs names the configuration each item came from. A blended
+            # loss that looks healthy can hide a dead configuration, so each is logged
+            # separately and never folded into the optimisation target.
+            if vision_item_configs and len(vision_item_configs) == len(fm_loss_vision_per_instance):
+                for cfg in sorted(set(vision_item_configs)):
+                    idx = [i for i, c in enumerate(vision_item_configs) if c == cfg]
+                    losses_dict[f"loss_vision_by_config/{cfg}"] = fm_loss_vision_per_instance[idx].mean().detach()
+                    losses_dict[f"items_by_config/{cfg}"] = torch.tensor(
+                        float(len(idx)), **self.tensor_kwargs_fp32
+                    )
         else:
             losses_dict["flow_matching_loss_vision"] = torch.tensor(0.0, **self.tensor_kwargs_fp32)
 
@@ -1040,6 +1096,21 @@ class OmniMoTModel(ImaginaireModel):
             losses_dict["flow_matching_loss_sound"] = torch.tensor(0.0, **self.tensor_kwargs_fp32)
 
         # 2. Load balancing auxiliary losses
+        # Keep the depth modality embedding in the backward graph on EVERY step (the
+        # framework's dummy-loss pattern, cf. preds_action above). Its real gradient is
+        # data-dependent -- only batches containing depth items touch it -- and under FSDP
+        # that made collective participation rank-dependent: ranks whose local batch had
+        # no depth items skipped its grad collectives while others didn't, desynchronising
+        # NCCL until the watchdog killed the job (observed: ALLREDUCE timeout at ~15 min).
+        _de = getattr(getattr(self, "net", None), "depth_modality_embed", None)
+        if _de is None and getattr(self, "net", None) is not None:
+            for _n, _p in self.net.named_parameters():
+                if _n.endswith("depth_modality_embed"):
+                    _de = _p
+                    break
+        if _de is not None and _de.requires_grad:
+            total_loss += 0.0 * _de.sum()
+
         for load_balancing_type in ["und", "gen"]:
             lbl_metadata = out_net.get(f"lbl_metadata_{load_balancing_type}", None)
             if lbl_metadata is None:
@@ -2803,6 +2874,66 @@ class OmniMoTModel(ImaginaireModel):
     def forward(self, xt, t):
         pass
 
+
+    def _build_per_vision_item_schedule(
+        self,
+        sequence_plans: list,
+        timesteps_vision: torch.Tensor,  # [B, T_vis]
+        sigmas_vision: torch.Tensor,  # [B, T_vis]
+        num_vision_items_per_sample: list[int] | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, list[bool], bool]:
+        """Per-vision-ITEM (timesteps, sigmas) with probability-gated RGB/depth coupling.
+
+        Aigen depth experiment (depth_experiment_plan.md §7). Base behaviour duplicates each
+        sample's schedule across its items, which is what the pretrained model saw. With
+        probability ``1 - depth_coupling_prob`` a sample's DEPTH TARGET instead gets its own
+        noise level drawn from the operating-region mixture:
+
+          * refinement      sigma_RGB high,        sigma_D in [0.2, 0.6]
+          * sim2real        sigma_RGB in [0.4,0.7], sigma_D in [0.2, 0.6]
+
+        Coupled steps keep joint generation (§9.4, both modalities integrating from 1 in
+        lockstep) in distribution; decoupled steps put the soft-conditioning operating
+        points (§9.2/9.3) in distribution. Clean conditioning items are unaffected — their
+        sigma is zeroed by the condition mask regardless of what is stored here.
+
+        Returns (timesteps_per_item, sigmas_per_item, is_depth_per_item, any_decoupled).
+        """
+        rf_cfg = self.config.rectified_flow_training_config
+        p_couple = float(getattr(rf_cfg, "depth_coupling_prob", 1.0))
+        roles_per_sample = [getattr(p, "vision_item_roles", None) or [] for p in sequence_plans]
+        has_roles = any(roles_per_sample)
+
+        ts_items, sg_items, is_depth, any_decoupled = [], [], [], False
+        for sample_idx, n_items in enumerate(
+            num_vision_items_per_sample or [1] * len(sequence_plans)
+        ):
+            roles = roles_per_sample[sample_idx] if has_roles else []
+            ts_row, sg_row = timesteps_vision[sample_idx], sigmas_vision[sample_idx]
+            for item_idx in range(n_items):
+                role = roles[item_idx] if item_idx < len(roles) else ""
+                item_is_depth = role in ("depth_control", "depth_target")
+                is_depth.append(item_is_depth)
+                if role == "depth_target" and torch.rand(()).item() >= p_couple:
+                    sigma_d = self._sample_depth_target_sigma()
+                    sg_items.append(torch.full_like(sg_row, sigma_d))
+                    ts_items.append(torch.full_like(ts_row, sigma_d * self.config.rectified_flow_inference_config.num_train_timesteps))
+                    any_decoupled = True
+                else:
+                    ts_items.append(ts_row)
+                    sg_items.append(sg_row)
+        return (
+            torch.stack(ts_items),  # [B_items, T_vis]
+            torch.stack(sg_items),  # [B_items, T_vis]
+            is_depth,
+            any_decoupled,
+        )
+
+    def _sample_depth_target_sigma(self) -> float:
+        """sigma_D for a decoupled depth target: the plan's refinement band [0.2, 0.6]."""
+        lo, hi = getattr(self.config.rectified_flow_training_config, "depth_sigma_range", (0.2, 0.6))
+        return float(lo + torch.rand(()).item() * (hi - lo))
+
     def get_data_and_condition(self, data_batch: dict[str, torch.Tensor], iteration: int = 1) -> GenerationDataClean:
         """
         - Get raw data of different modalities from databatch
@@ -2980,8 +3111,22 @@ class OmniMoTModel(ImaginaireModel):
                     item = data_batch[input_key][i]
                     if isinstance(item, torch.Tensor):
                         item = [item]
-                    assert item[0].dtype == torch.uint8, "Video data is not in uint8 format."
-                    data_batch[input_key][i] = torch.stack(item).to(**self.tensor_kwargs) / 127.5 - 1.0
+                    if item[0].dtype == torch.uint8:
+                        data_batch[input_key][i] = torch.stack(item).to(**self.tensor_kwargs) / 127.5 - 1.0
+                    else:
+                        # Aigen RGB-D loader emits pre-normalized float32 [-1,1] for ALL
+                        # its samples (single-item included) so multi-item and single-item
+                        # samples mix in one packed batch. This branch is reached only for
+                        # all-single-item batches (e.g. every sample is RGB-only replay) --
+                        # the multi-item flatten path never runs there, so is_preprocessed
+                        # is unset and the old hard uint8 assert crashed ~1-2% of steps.
+                        assert torch.is_floating_point(item[0]), (
+                            f"Video data must be uint8 or pre-normalized float, got {item[0].dtype}"
+                        )
+                        assert item[0].min() >= -1.001 and item[0].max() <= 1.001, (
+                            "Float video data must be pre-normalized to [-1, 1]."
+                        )
+                        data_batch[input_key][i] = torch.stack(item).to(**self.tensor_kwargs)
                 data_batch[IS_PREPROCESSED_KEY] = True
 
     def _normalize_action_databatch(

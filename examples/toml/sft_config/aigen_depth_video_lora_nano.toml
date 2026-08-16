@@ -1,0 +1,10 @@
+# aigen_depth_video_lora_nano — Aigen RGB->depth video LoRA on Cosmos3-Nano.
+# All substantive settings live in the experiment config; this TOML only names it.
+
+[job]
+task       = "vfm"
+experiment = "aigen_depth_video_lora_nano"
+project    = "cosmos3"
+group      = "aigen"
+name       = "aigen_depth_video_lora_nano"
+wandb_mode = "online"

@@ -30,6 +30,10 @@ class Cosmos3VFMNetworkConfig(PretrainedConfig):
         vision_gen=True,
         action_gen=False,
         sound_gen=False,
+        # Aigen depth experiment: instantiate the additive depth modality tag. Must be a
+        # field on the NETWORK config -- the network reads its own config, not the model
+        # config, so a model-level flag alone silently leaves the parameter uninstantiated.
+        depth_modality_embed=False,
         vlm_config=None,
         latent_patch_size=2,
         latent_downsample_factor=8,
@@ -64,6 +68,7 @@ class Cosmos3VFMNetworkConfig(PretrainedConfig):
     ):
         self.vision_gen = vision_gen
         self.sound_gen = sound_gen
+        self.depth_modality_embed_enabled = depth_modality_embed
         self.vlm_config = vlm_config
         self.latent_patch_size = latent_patch_size
         self.latent_downsample_factor = latent_downsample_factor
@@ -216,6 +221,21 @@ class Cosmos3VFMNetwork(PreTrainedModel):
             self.llm2sound = nn.Linear(self.hidden_size, config.sound_dim)
             self.sound_modality_embed = nn.Parameter(torch.zeros(self.hidden_size))
 
+        # Depth modality tag (Aigen depth experiment). Depth reuses the VISION path
+        # entirely -- same Wan VAE, same vae2llm projection -- so the only new DM-side
+        # parameter is this additive tag, which lets the model tell a depth item from an
+        # RGB item once both are noised (clean items self-identify by content; noisy ones
+        # at high sigma do not, and depth shares its RGB partner's (t,h,w) mRoPE coords).
+        # Deliberately zero-init and NOT initialised in init_weights: at step 0 depth is
+        # treated exactly as vision, and the tag differentiates only as data demands.
+        # Its norm is logged as a training diagnostic.
+        if getattr(config, "depth_modality_embed", False) or getattr(
+            config, "depth_modality_embed_enabled", False
+        ):
+            self.depth_modality_embed = nn.Parameter(torch.zeros(self.hidden_size))
+        else:
+            self.depth_modality_embed = None
+
         self.config = config
         self.parallel_dims = None
 
@@ -249,6 +269,11 @@ class Cosmos3VFMNetwork(PreTrainedModel):
 
             std = 1.0 / math.sqrt(self.hidden_size)
             torch.nn.init.trunc_normal_(self.action_modality_embed, std=std, a=-3 * std, b=3 * std)
+        if getattr(self, "depth_modality_embed", None) is not None:
+            # ZERO is this parameter's real init (step-0 no-op by design). It must be set
+            # HERE because the network is constructed on the meta device: the zeros in
+            # __init__ never materialize, and to_empty() yields arbitrary memory.
+            torch.nn.init.zeros_(self.depth_modality_embed)
 
             if self.action_pos_embed is not None:
                 self.action_pos_embed._init_weights()
@@ -642,6 +667,26 @@ class Cosmos3VFMNetwork(PreTrainedModel):
                 target_dtype
             )  # [total_vision_patches,hidden_size]
             packed_tokens_vision = packed_tokens_vision + latent_token_pos_emb  # [total_vision_patches,hidden_size]
+
+        if self.depth_modality_embed is not None:
+            # UNCONDITIONAL application (mask is zero when a batch has no depth items).
+            # This must not sit behind a data-dependent branch: the embedding is a sharded
+            # DTensor under FSDP, and elementwise ops on it issue implicit collectives --
+            # a rank whose local batch lacked depth items would skip those collectives and
+            # desynchronise NCCL (observed: deterministic ALLREDUCE watchdog death at the
+            # same SeqNum ~iteration 20 on two consecutive runs). Every rank executes the
+            # identical op sequence every step; the zero mask makes it a no-op numerically.
+            counts = [t * h * w for (t, h, w) in vision.token_shapes]
+            raw_flags = list(getattr(vision, "item_is_depth", None) or [])[: len(counts)]
+            raw_flags += [False] * (len(counts) - len(raw_flags))
+            flags = torch.tensor(raw_flags, device=packed_tokens_vision.device, dtype=torch.bool)
+            depth_token_mask = torch.repeat_interleave(
+                flags, torch.tensor(counts, device=packed_tokens_vision.device)
+            )  # [total_vision_patches]
+            packed_tokens_vision = packed_tokens_vision + (
+                depth_token_mask.unsqueeze(-1).to(target_dtype)
+                * self.depth_modality_embed.to(target_dtype)
+            )
 
         has_noisy_vision = vision.mse_loss_indexes.numel() > 0
 

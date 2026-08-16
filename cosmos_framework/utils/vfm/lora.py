@@ -156,7 +156,12 @@ def inject_lora_pre_fsdp(
     lora_params = 0
     frozen_params = 0
     for name, param in network.named_parameters():
-        if "lora_" in name:
+        # depth_modality_embed only exists when the depth experiment enables it, and it is
+        # the experiment's one full-trained parameter. Without this exemption the blanket
+        # freeze runs BEFORE optimizer key selection (which skips already-frozen params),
+        # so keys_to_select=["depth_modality_embed"] silently matches nothing and the tag
+        # stays at zero forever.
+        if "lora_" in name or name.endswith("depth_modality_embed"):
             param.requires_grad_(True)
             lora_params += param.numel()
         else:

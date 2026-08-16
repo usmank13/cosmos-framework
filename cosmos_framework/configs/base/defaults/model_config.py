@@ -91,6 +91,15 @@ class RectifiedFlowTrainingConfig:
     # ([B,1]), independent of vision's DF mode. If action opts in to the high-sigma strategy,
     # it reuses the global ratio / min / max.
     independent_action_schedule: bool = False
+    # --- Aigen depth experiment (depth_experiment_plan.md §7) ---
+    # Probability that a DEPTH TARGET shares its RGB partner's sigma. 1.0 reproduces the
+    # legacy fully-coupled behaviour exactly (one sigma per sample, duplicated across that
+    # sample's vision items); < 1.0 lets depth targets draw an independent sigma from
+    # ``depth_sigma_range`` on the remaining fraction of steps, putting the soft-conditioning
+    # operating points in distribution while coupled steps keep joint generation in it.
+    depth_coupling_prob: float = 1.0
+    # sigma_D band for decoupled depth targets (the plan's depth-refinement region).
+    depth_sigma_range: Any = (0.2, 0.6)
     shift_action: int | None = None  # must be int; None → inherit `shift` (which must also be int)
     use_high_sigma_strategy_action: bool = False
 
@@ -268,6 +277,10 @@ class OmniMoTModelConfig:
 
     # sound configs
     sound_gen: bool = False  # whether to use sound related parameters and condition/generate sound tokens
+    # Aigen depth experiment: instantiate the additive depth modality tag (one hidden_size
+    # vector, zero-init). Depth reuses the vision VAE + vae2llm projection, so this is the
+    # ONLY new DM-side parameter. False leaves the model byte-identical to upstream.
+    depth_modality_embed: bool = False
     sound_tokenizer: LazyDict | None = None  # Sound tokenizer config (e.g., AVAE)
     sound_dim: int | None = None  # Sound latent channel size (e.g., 64 for AVAE 48kHz)
     sound_latent_fps: int = 25  # Sound tokenizer's latent rate (e.g., 48kHz / 1920 hop = 25 Hz)

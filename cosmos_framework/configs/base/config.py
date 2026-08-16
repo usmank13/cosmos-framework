@@ -97,6 +97,7 @@ def make_config() -> Config:
 
     # Register shipped experiments explicitly.
     import cosmos_framework.configs.base.experiment.sft.aigen_depth_lora  # noqa: F401
+    import cosmos_framework.configs.base.experiment.sft.aigen_rgbd_depth  # noqa: F401
     import cosmos_framework.configs.base.experiment.sft.aigen_transfer_lora  # noqa: F401
     import cosmos_framework.configs.base.experiment.sft.vision_sft_nano  # noqa: F401
     import cosmos_framework.configs.base.experiment.sft.vision_sft_super  # noqa: F401

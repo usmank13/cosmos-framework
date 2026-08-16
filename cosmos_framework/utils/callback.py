@@ -451,6 +451,30 @@ class WandBCallback(Callback):
                 wandb.log({f"timer/{key}": value for key, value in timer_results.items()}, step=iteration)
                 wandb.log({"train/loss": avg_loss}, step=iteration)
                 wandb.log({"iteration": iteration}, step=iteration)
+
+                # Aigen diagnostics: the model puts extra scalars on output_batch
+                # (per-configuration loss slices, the depth modality-tag norm). Without
+                # this pass-through only the blended train/loss reaches W&B, which is
+                # exactly the situation the plan warns about -- a healthy average can hide
+                # a dead configuration. Rank-0 view; per-config keys are sparse by nature
+                # (a config only appears on steps where it was sampled).
+                _extra = {}
+                for _k, _v in output_batch.items():
+                    if not (
+                        _k.startswith(("loss_vision_by_config/", "items_by_config/"))
+                        or _k in ("depth_modality_embed_norm", "flow_matching_loss_vision")
+                    ):
+                        continue
+                    try:
+                        if torch.is_tensor(_v):
+                            if _v.numel() == 1:
+                                _extra[f"aigen/{_k}"] = _v.item()
+                        elif isinstance(_v, (int, float)):
+                            _extra[f"aigen/{_k}"] = float(_v)
+                    except Exception:
+                        pass
+                if _extra:
+                    wandb.log(_extra, step=iteration)
             self.trainer.training_timer.reset()
 
     def on_validation_start(
